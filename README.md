@@ -96,6 +96,10 @@ As marcas ficam no `config.json` (rebuild da imagem ao mudar).
 4. Acesse: `kubectl -n eco port-forward svc/eco-web 8080:80` e abra http://localhost:8080
 5. Teste a coleta sem esperar a hora cheia: `kubectl -n eco create job --from=cronjob/eco-collector coleta-manual`
 
+6. Suba o monitoramento: `kubectl apply -f k8s/observabilidade.yaml` e, em dois terminais separados:
+   - `kubectl -n eco port-forward svc/prometheus 9090:9090` e abra http://localhost:9090/targets (os pods do `eco-web` devem estar UP);
+   - `kubectl -n eco port-forward svc/grafana 3000:3000` e abra http://localhost:3000 (admin / senha do `Secret` `grafana-admin`), painel "Eco".
+
 Escalabilidade: o `HorizontalPodAutoscaler` mantém de 2 a 6 réplicas do `eco-web` (CPU 70%) e exige metrics-server no cluster. Os pods têm `requests/limits`, rodam sem root e com sistema de arquivos somente leitura.
 
 ## Observabilidade
@@ -104,7 +108,7 @@ Escalabilidade: o `HorizontalPodAutoscaler` mantém de 2 a 6 réplicas do `eco-w
 - **Métricas** (`/metrics`): `eco_http_requests_total`, `eco_mentions` (por marca e sentimento), `eco_source_up`, `eco_source_items`, `eco_source_seconds`, `eco_last_run_timestamp_seconds`, `eco_uptime_seconds`.
 - **Saúde**: `/health` consulta o banco; é usado nas probes `readiness` e `liveness`.
 - **Painel**: `observability/grafana/eco.json`, já provisionado no Compose.
-- No Kubernetes os pods trazem as anotações `prometheus.io/*` para um Prometheus que descubra pods.
+- **No Kubernetes**, `k8s/observabilidade.yaml` sobe o Prometheus e o Grafana no namespace `eco`. O Prometheus descobre sozinho cada pod do `eco-web` pelas anotações `prometheus.io/*` (permissão mínima: um `Role` que só lê pods do namespace), e o Grafana já vem com o mesmo painel do Compose.
 
 ## CI (GitHub Actions)
 
@@ -112,5 +116,6 @@ A cada push: roda os testes (`python -m unittest`), valida os manifestos com kub
 
 ## Limites conhecidos
 
+- No Kubernetes, o Prometheus guarda 7 dias de histórico em disco temporário (`emptyDir`): se o pod reiniciar, o histórico se perde. O Grafana também não persiste alterações feitas na interface.
 - O Postgres do Kubernetes é uma instância única com volume (suficiente para estudo). Em produção, use um banco gerenciado.
 - As senhas do `Secret` são de exemplo. Não suba senhas reais para o GitHub.
