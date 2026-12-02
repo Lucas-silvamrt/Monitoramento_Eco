@@ -1,0 +1,8 @@
+{"title":"Eco","uid":"eco","schemaVersion":39,"refresh":"30s","time":{"from":"now-6h","to":"now"},
+"panels":[
+{"id":1,"type":"bargauge","title":"Menções por sentimento (última busca)","gridPos":{"x":0,"y":0,"w":8,"h":7},"datasource":{"type":"prometheus","uid":"prom"},"targets":[{"expr":"max by (sentiment) (eco_mentions)","legendFormat":"{{sentiment}}","instant":true}]},
+{"id":2,"type":"table","title":"Fontes na última busca (1 = respondeu)","gridPos":{"x":8,"y":0,"w":8,"h":7},"datasource":{"type":"prometheus","uid":"prom"},"targets":[{"expr":"max by (brand, source) (eco_source_up)","format":"table","instant":true}]},
+{"id":3,"type":"stat","title":"Tempo desde a última busca","gridPos":{"x":16,"y":0,"w":8,"h":7},"datasource":{"type":"prometheus","uid":"prom"},"fieldConfig":{"defaults":{"unit":"s"}},"targets":[{"expr":"time() - max(eco_last_run_timestamp_seconds)","instant":true}]},
+{"id":4,"type":"timeseries","title":"Requisições por segundo","gridPos":{"x":0,"y":7,"w":12,"h":8},"datasource":{"type":"prometheus","uid":"prom"},"targets":[{"expr":"sum by (path) (rate(eco_http_requests_total[5m]))","legendFormat":"{{path}}"}]},
+{"id":5,"type":"timeseries","title":"Itens por fonte","gridPos":{"x":12,"y":7,"w":12,"h":8},"datasource":{"type":"prometheus","uid":"prom"},"targets":[{"expr":"max by (brand, source) (eco_source_items)","legendFormat":"{{brand}} / {{source}}"}]}
+]}
