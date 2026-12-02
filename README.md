@@ -56,3 +56,61 @@ Se `python` não for reconhecido pelo agendador, use o caminho completo de `wher
 - O Reddit às vezes bloqueia pedidos automáticos; nesse caso o Eco avisa e segue com as outras fontes.
 - O texto das menções vem da internet e é tratado como dado, mas a IA pode errar. Revise antes de responder.
 - Os dados ficam em `eco.db` na sua máquina. O marcador "resolvida" fica no navegador.
+
+---
+
+# Versão DevOps: Docker, Kubernetes e observabilidade
+
+## Arquitetura
+
+```
+CronJob (coleta a cada hora) ──► PostgreSQL ◄── eco-web (2 a 6 réplicas, HPA)
+                                                   │  /  /health  /metrics
+                                         Prometheus ◄┘──► Grafana
+```
+
+- **Coleta** (`eco.py run`): busca nas fontes, classifica e grava no banco. No Kubernetes roda como `CronJob`; no Compose, como um laço de hora em hora.
+- **Web** (`server.py`): serve o dashboard em `/`, a saúde em `/health` (probes) e as métricas em `/metrics`. Não guarda estado, então escala com réplicas.
+- **Banco**: PostgreSQL quando existe `DATABASE_URL`; sem ela, o Eco usa SQLite local como antes.
+
+## Docker Compose (local)
+
+```powershell
+docker compose up --build
+```
+
+| Serviço | Endereço |
+|---|---|
+| Dashboard | http://localhost:8000 |
+| Prometheus | http://localhost:9090 |
+| Grafana (admin / admin) | http://localhost:3000, painel "Eco" |
+
+Para usar IA na classificação: `$env:ANTHROPIC_API_KEY="sua-chave"` antes do `docker compose up`.
+As marcas ficam no `config.json` (rebuild da imagem ao mudar).
+
+## Kubernetes
+
+1. Troque o endereço da imagem em `k8s/eco.yaml` (duas ocorrências) e as senhas do `Secret`.
+2. Edite as marcas no `ConfigMap` do mesmo arquivo.
+3. Aplique: `kubectl apply -f k8s/eco.yaml`
+4. Acesse: `kubectl -n eco port-forward svc/eco-web 8080:80` e abra http://localhost:8080
+5. Teste a coleta sem esperar a hora cheia: `kubectl -n eco create job --from=cronjob/eco-collector coleta-manual`
+
+Escalabilidade: o `HorizontalPodAutoscaler` mantém de 2 a 6 réplicas do `eco-web` (CPU 70%) e exige metrics-server no cluster. Os pods têm `requests/limits`, rodam sem root e com sistema de arquivos somente leitura.
+
+## Observabilidade
+
+- **Logs**: JSON, um evento por linha (`ECO_LOG_JSON=1`), com marca, fonte e itens.
+- **Métricas** (`/metrics`): `eco_http_requests_total`, `eco_mentions` (por marca e sentimento), `eco_source_up`, `eco_source_items`, `eco_source_seconds`, `eco_last_run_timestamp_seconds`, `eco_uptime_seconds`.
+- **Saúde**: `/health` consulta o banco; é usado nas probes `readiness` e `liveness`.
+- **Painel**: `observability/grafana/eco.json`, já provisionado no Compose.
+- No Kubernetes os pods trazem as anotações `prometheus.io/*` para um Prometheus que descubra pods.
+
+## CI (GitHub Actions)
+
+A cada push: roda os testes (`python -m unittest`), valida os manifestos com kubeconform e constrói a imagem. Na branch `main`, publica a imagem no GitHub Container Registry (`ghcr.io/<usuario>/<repositorio>`).
+
+## Limites conhecidos
+
+- O Postgres do Kubernetes é uma instância única com volume (suficiente para estudo). Em produção, use um banco gerenciado.
+- As senhas do `Secret` são de exemplo. Não suba senhas reais para o GitHub.

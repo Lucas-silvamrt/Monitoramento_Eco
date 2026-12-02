@@ -1,0 +1,188 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: eco
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: eco-secrets
+  namespace: eco
+type: Opaque
+stringData:
+  POSTGRES_PASSWORD: troque-esta-senha
+  DATABASE_URL: postgresql://eco:troque-esta-senha@postgres:5432/eco
+  ANTHROPIC_API_KEY: ""
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eco-config
+  namespace: eco
+data:
+  config.json: |
+    {
+      "days": 7,
+      "fontes": ["google", "hn"],
+      "brands": [{"name": "Serasa", "aliases": [], "exclude": [], "require": []}],
+      "feeds": []
+    }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: eco
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: eco
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: postgres}
+  template:
+    metadata:
+      labels: {app: postgres}
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports: [{containerPort: 5432}]
+          env:
+            - {name: POSTGRES_USER, value: eco}
+            - {name: POSTGRES_DB, value: eco}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: eco-secrets, key: POSTGRES_PASSWORD}}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          readinessProbe:
+            exec: {command: ["pg_isready", "-U", "eco"]}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: postgres-data}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: eco
+spec:
+  selector: {app: postgres}
+  ports: [{port: 5432, targetPort: 5432}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eco-web
+  namespace: eco
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: eco-web}
+  template:
+    metadata:
+      labels: {app: eco-web}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: /metrics
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001}
+      containers:
+        - name: web
+          image: ghcr.io/lucas-silvamrt/monitoramento_eco:latest
+          ports: [{containerPort: 8000}]
+          envFrom: [{secretRef: {name: eco-secrets}}]
+          env:
+            - {name: ECO_LOG_JSON, value: "1"}
+            - {name: ECO_CONFIG, value: /config/config.json}
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: eco-config}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: eco-web
+  namespace: eco
+spec:
+  selector: {app: eco-web}
+  ports: [{port: 80, targetPort: 8000}]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: eco-web
+  namespace: eco
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: eco-web}
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 70}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: eco-collector
+  namespace: eco
+spec:
+  schedule: "0 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: OnFailure
+          securityContext: {runAsNonRoot: true, runAsUser: 10001}
+          containers:
+            - name: collector
+              image: ghcr.io/lucas-silvamrt/monitoramento_eco:latest
+              command: ["python", "eco.py", "run"]
+              envFrom: [{secretRef: {name: eco-secrets}}]
+              env:
+                - {name: ECO_LOG_JSON, value: "1"}
+                - {name: ECO_CONFIG, value: /config/config.json}
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {cpu: 300m, memory: 256Mi}
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true}
+              volumeMounts:
+                - {name: config, mountPath: /config, readOnly: true}
+          volumes:
+            - name: config
+              configMap: {name: eco-config}

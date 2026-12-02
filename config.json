@@ -1,10 +1,19 @@
 {
   "days": 7,
+  "fontes": [
+    "google",
+    "hn"
+  ],
   "hl": "pt-BR",
   "gl": "BR",
   "ceid": "BR:pt-419",
   "brands": [
-    {"name": "Serasa", "aliases": [], "exclude": [], "require": []}
+    {
+      "name": "Serasa",
+      "aliases": [],
+      "exclude": [],
+      "require": []
+    }
   ],
   "feeds": []
 }

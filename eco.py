@@ -14,8 +14,19 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 ROOT = Path(__file__).parent
-CFG, DB, OUT = ROOT / "config.json", ROOT / "eco.db", ROOT / "dashboard.html"
+CFG = Path(os.environ.get("ECO_CONFIG", ROOT / "config.json"))
+DBF, OUT = ROOT / "eco.db", ROOT / "dashboard.html"
 UA = "Mozilla/5.0 (compatible; EcoPersonalMonitor/1.0)"
+
+
+def log(msg, level="info", **kw):
+    """Log em texto no terminal ou em JSON (ECO_LOG_JSON=1), um evento por linha."""
+    msg = str(msg).strip()
+    if os.environ.get("ECO_LOG_JSON"):
+        print(json.dumps({"ts": datetime.now(timezone.utc).isoformat(), "level": level, "msg": msg, **kw},
+                         ensure_ascii=False), flush=True)
+    else:
+        print(msg, flush=True)
 
 
 # ---------- utilidades ----------
@@ -105,7 +116,7 @@ def src_feeds(cfg):
         try:
             out += [dict(x, source=f.get("type", "Feed"), outlet=f["name"]) for x in parse_feed(get(f["url"]))]
         except Exception as e:
-            print("  aviso: feed '%s' falhou (%s)" % (f.get("name"), e))
+            log("  aviso: feed '%s' falhou (%s)" % (f.get("name"), e))
     return out
 
 def matches(b, item):
@@ -173,16 +184,47 @@ def classify_ai(b, item):
 
 
 # ---------- banco ----------
-def connect():
-    db = sqlite3.connect(DB)
-    db.execute("""CREATE TABLE IF NOT EXISTS mentions(
-        id TEXT PRIMARY KEY, brand TEXT, source TEXT, outlet TEXT, title TEXT, snippet TEXT, url TEXT,
-        published TEXT, sentiment TEXT, reason TEXT, opportunity INT, reply_formal TEXT, reply_close TEXT,
-        ai INT, ignored INT DEFAULT 0, fetched TEXT)""")
-    try:
-        db.execute("ALTER TABLE mentions ADD COLUMN run TEXT")
-    except sqlite3.OperationalError:
-        pass
+class Store:
+    """SQLite (padrão) ou PostgreSQL (quando DATABASE_URL está definida)."""
+    def __init__(self):
+        self.pg = os.environ.get("DATABASE_URL")
+        if self.pg:
+            import psycopg2
+            self.c = psycopg2.connect(self.pg)
+        else:
+            self.c = sqlite3.connect(DBF)
+
+    def execute(self, sql, args=()):
+        cur = self.c.cursor()
+        cur.execute(sql.replace("?", "%s") if self.pg else sql, args)
+        return cur
+
+    def rows(self, sql, args=()):
+        cur = self.execute(sql, args)
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    def commit(self):
+        self.c.commit()
+
+    def close(self):
+        self.c.close()
+
+def connect(init=True):
+    db = Store()
+    if init:
+        db.execute("""CREATE TABLE IF NOT EXISTS mentions(
+            id TEXT PRIMARY KEY, brand TEXT, source TEXT, outlet TEXT, title TEXT, snippet TEXT, url TEXT,
+            published TEXT, sentiment TEXT, reason TEXT, opportunity INT, reply_formal TEXT, reply_close TEXT,
+            ai INT, ignored INT DEFAULT 0, fetched TEXT, run TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS runs(
+            run TEXT, brand TEXT, source TEXT, items INT, ok INT, seconds REAL)""")
+        if not db.pg:  # bancos SQLite criados antes da coluna 'run'
+            try:
+                db.execute("ALTER TABLE mentions ADD COLUMN run TEXT")
+            except sqlite3.OperationalError:
+                pass
+        db.commit()
     return db
 
 def mention_id(brand, item):
@@ -194,21 +236,26 @@ def run(use_ai, limit):
     cfg = {"days": 7, "hl": "pt-BR", "gl": "BR", "ceid": "BR:pt-419", **json.loads(CFG.read_text(encoding="utf-8"))}
     use_ai = use_ai and bool(os.environ.get("ANTHROPIC_API_KEY"))
     if not use_ai:
-        print("IA desligada (--no-ai ou ANTHROPIC_API_KEY ausente): usando palavras-chave.")
+        log("IA desligada (--no-ai ou ANTHROPIC_API_KEY ausente): usando palavras-chave.")
     db, feeds = connect(), src_feeds(cfg)
     rid = datetime.now(timezone.utc).isoformat()
     cutoff = datetime.now(timezone.utc) - timedelta(days=cfg["days"])
     for b in cfg["brands"]:
         b["terms"] = [b["name"]] + b.get("aliases", [])
-        print("\n== %s ==" % b["name"])
+        log("\n== %s ==" % b["name"])
         items = list(feeds)
-        for fn in (src_google, src_hn, src_reddit):
+        fontes = {"google": src_google, "hn": src_hn, "reddit": src_reddit}
+        for nome in cfg.get("fontes", ["google", "hn"]):
+            t0, ok, n = time.time(), 1, 0
             try:
-                got = fn(b, cfg)
-                print("  %-12s %d itens" % (fn.__name__[4:], len(got)))
+                got = fontes[nome](b, cfg)
+                n = len(got)
+                log("  %-12s %d itens" % (nome, n), brand=b["name"], source=nome, items=n)
                 items += got
             except Exception as e:
-                print("  aviso: %s falhou (%s)" % (fn.__name__[4:], e))
+                ok = 0
+                log("  aviso: %s falhou (%s)" % (nome, e), level="warning", brand=b["name"], source=nome)
+            db.execute("INSERT INTO runs VALUES(?,?,?,?,?,?)", (rid, b["name"], nome, n, ok, round(time.time() - t0, 2)))
         new, seen = [], set()
         for it in items:
             if (it["published"] and it["published"] < cutoff) or not matches(b, it):
@@ -221,17 +268,17 @@ def run(use_ai, limit):
                 continue  # já classificada antes: só entra nesta busca
             new.append(it)
         new.sort(key=lambda x: x["published"] or cutoff, reverse=True)
-        print("  %d menções novas" % len(new))
+        log("  %d menções novas" % len(new))
         for i, it in enumerate(new):
             c = None
             if use_ai and i < limit:
                 try:
                     c = classify_ai(b, it)
                 except urllib.error.HTTPError as e:
-                    print("  aviso: API respondeu %s; seguindo sem IA" % e.code)
+                    log("  aviso: API respondeu %s; seguindo sem IA" % e.code)
                     use_ai = e.code not in (401, 403)
                 except Exception as e:
-                    print("  aviso: IA falhou (%s)" % e)
+                    log("  aviso: IA falhou (%s)" % e)
             c = c or classify_lex(it)
             db.execute("INSERT INTO mentions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
                 it["id"], b["name"], it["source"], it["outlet"] or "", it["title"], it["snippet"][:600], it["url"],
@@ -239,18 +286,22 @@ def run(use_ai, limit):
                 int(c["opportunity"]), c["reply_formal"], c["reply_close"], c["ai"],
                 0 if c["about_brand"] else 1, datetime.now(timezone.utc).isoformat(), rid))
         db.commit()
-    build(db, rid)
+    db.commit()
+    if not db.pg:  # na nuvem o dashboard é servido pelo server.py
+        build(db, rid)
+
+def latest_run(db):
+    return (db.rows("SELECT MAX(run) AS r FROM runs")[0]["r"]
+            or db.rows("SELECT MAX(run) AS r FROM mentions")[0]["r"])
+
+def render(db, rid=None):
+    rid = rid or latest_run(db)
+    rows = db.rows("SELECT * FROM mentions WHERE ignored=0 AND run=? ORDER BY published DESC LIMIT 600", (rid,))
+    return TEMPLATE.replace("__DATA__", json.dumps(rows, ensure_ascii=False).replace("</", "<\\/"))
 
 def build(db=None, rid=None):
-    db = db or connect()
-    db.row_factory = sqlite3.Row
-    rid = rid or db.execute("SELECT MAX(run) FROM mentions").fetchone()[0]
-    rows = [dict(r) for r in db.execute(
-        "SELECT * FROM mentions WHERE ignored=0 AND run=? ORDER BY published DESC LIMIT 600", (rid,))]
-    data = json.dumps(rows, ensure_ascii=False).replace("</", "<\\/")
-    OUT.write_text(TEMPLATE.replace("__DATA__", data), encoding="utf-8")
-    print("\nDashboard: %s (%d menções)" % (OUT, len(rows)))
-
+    OUT.write_text(render(db or connect(), rid), encoding="utf-8")
+    log("\nDashboard: %s" % OUT)
 
 TEMPLATE = r"""<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Eco</title>
@@ -322,13 +373,13 @@ $("td").onclick=e=>{st.td=!st.td;e.target.setAttribute("aria-pressed",st.td);dra
 # ---------- limpeza ao fechar ----------
 def limpar():
     """Apaga o banco e o dashboard (as buscas salvas)."""
-    for f in (DB, OUT):
+    for f in (DBF, OUT):
         try:
             f.unlink()
         except FileNotFoundError:
             pass
         except OSError as e:
-            print("aviso: não consegui apagar %s (%s)" % (f.name, e))
+            log("aviso: não consegui apagar %s (%s)" % (f.name, e))
 
 def limpar_ao_fechar():
     """Chama limpar() ao sair, com Ctrl+C ou ao fechar a janela do terminal."""
@@ -363,7 +414,7 @@ def ver(port=8765):
     limpar_ao_fechar()
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), _Handler)
     webbrowser.open("http://127.0.0.1:%d/" % port)
-    print("Dashboard em http://127.0.0.1:%d/ — feche esta janela (ou Ctrl+C) para apagar as buscas." % port)
+    log("Dashboard em http://127.0.0.1:%d/ — feche esta janela (ou Ctrl+C) para apagar as buscas." % port)
     try:
         srv.serve_forever()
     finally:
