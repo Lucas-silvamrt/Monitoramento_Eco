@@ -1,0 +1,45 @@
+x-eco-env: &eco-env
+  DATABASE_URL: postgresql://eco:eco@db:5432/eco
+  ECO_LOG_JSON: "1"
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment: {POSTGRES_USER: eco, POSTGRES_PASSWORD: eco, POSTGRES_DB: eco}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U eco"]
+      interval: 5s
+      retries: 10
+
+  web:
+    build: .
+    environment: *eco-env
+    ports: ["8000:8000"]
+    depends_on: {db: {condition: service_healthy}}
+
+  collector:
+    build: .
+    environment:
+      <<: *eco-env
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    command: ["sh", "-c", "while true; do python eco.py run; sleep 3600; done"]
+    depends_on: {db: {condition: service_healthy}}
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes: ["./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+    depends_on: [web]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    ports: ["3000:3000"]
+    volumes:
+      - ./observability/grafana/datasource.yml:/etc/grafana/provisioning/datasources/datasource.yml:ro
+      - ./observability/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./observability/grafana/eco.json:/var/lib/grafana/dashboards/eco.json:ro
+    depends_on: [prometheus]
+
+volumes:
+  pgdata:
